@@ -98,6 +98,35 @@ impl Incoming {
     pub fn orig_dst_cid(&self) -> ConnectionId {
         *self.0.as_ref().unwrap().inner.orig_dst_cid()
     }
+
+    /// The ALPN protocols offered by the client, parsed from the Initial packet's TLS ClientHello
+    ///
+    /// This is a best-effort routing hint peeked from the Initial packet before the TLS handshake
+    /// begins. It lets the caller pick a per-connection `ServerConfig` (via [`Incoming::accept_with`])
+    /// based on which protocol the client wants, for example to co-listen QUIC and WebTransport on a
+    /// single UDP port.
+    ///
+    /// This is only a hint and parsing fails safe: on any truncated, fragmented, or malformed
+    /// ClientHello the returned slice is empty. Correctness is still fully enforced by whichever
+    /// `ServerConfig` is used, so a wrong or empty parse can at worst cause a handshake failure,
+    /// never an authentication downgrade.
+    pub fn alpn(&self) -> &[Vec<u8>] {
+        self.0.as_ref().unwrap().inner.alpn()
+    }
+
+    /// The server name (SNI) offered by the client, parsed from the Initial packet's TLS ClientHello
+    ///
+    /// This is a best-effort routing hint peeked from the Initial packet before the TLS handshake
+    /// begins. It lets the caller pick a per-connection `ServerConfig` (via [`Incoming::accept_with`])
+    /// before the handshake.
+    ///
+    /// This is only a hint and parsing fails safe: on any truncated, fragmented, or malformed
+    /// ClientHello this returns `None`. Correctness is still fully enforced by whichever
+    /// `ServerConfig` is used, so a wrong or absent parse can at worst cause a handshake failure,
+    /// never an authentication downgrade.
+    pub fn server_name(&self) -> Option<&str> {
+        self.0.as_ref().unwrap().inner.server_name()
+    }
 }
 
 impl Drop for Incoming {

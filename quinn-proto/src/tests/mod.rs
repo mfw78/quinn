@@ -674,6 +674,40 @@ fn zero_rtt_rejection() {
     assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
 }
 
+#[test]
+fn incoming_alpn_and_sni_peek() {
+    let _guard = subscribe();
+    let server_config = ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(vec![
+        "h3".into(),
+        "libp2p".into(),
+    ])));
+    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+
+    // Capture the ALPN/SNI that the server observes on the Incoming, before the handshake.
+    let captured: Arc<Mutex<Option<(Vec<Vec<u8>>, Option<String>)>>> = Arc::new(Mutex::new(None));
+    let sink = captured.clone();
+    pair.server.handle_incoming = Box::new(move |incoming: &Incoming| {
+        *sink.lock().unwrap() = Some((
+            incoming.alpn().to_vec(),
+            incoming.server_name().map(str::to_owned),
+        ));
+        IncomingConnectionBehavior::Accept
+    });
+
+    let client_config = ClientConfig::new(Arc::new(client_crypto_with_alpn(vec!["libp2p".into()])));
+    let _client_ch = pair.begin_connect(client_config);
+    pair.drive();
+
+    let (alpn, sni) = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("server handled an Incoming");
+    assert_eq!(alpn, vec![b"libp2p".to_vec()]);
+    // `begin_connect` uses the server name "localhost".
+    assert_eq!(sni.as_deref(), Some("localhost"));
+}
+
 fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: F) {
     // caller sets the server limit to 4000 bytes
     // the client writes 8000 bytes

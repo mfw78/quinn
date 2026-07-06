@@ -513,6 +513,14 @@ impl Endpoint {
         self.index
             .insert_initial_incoming(header.dst_cid, incoming_idx);
 
+        // Best-effort peek at the client's offered ALPN/SNI. We decrypt a *clone* of the Initial
+        // payload with the Initial keys (which are derived solely from the client DCID and require
+        // no ServerConfig) so we do not disturb the buffer that `accept()` decrypts later. This is
+        // purely a routing hint; on any failure we fall back to empty/None (see `Incoming::alpn`).
+        let packet_number = header.number.expand(0);
+        let (alpn, server_name) =
+            peek_client_hello(&crypto, packet_number, &packet.header_data, &packet.payload);
+
         Some(DatagramEvent::NewConnection(Incoming {
             received_at: event.now,
             addresses,
@@ -527,6 +535,8 @@ impl Endpoint {
             token,
             incoming_idx,
             improper_drop_warner: IncomingImproperDropWarner,
+            alpn,
+            server_name,
         }))
     }
 
@@ -1170,6 +1180,10 @@ pub struct Incoming {
     token: IncomingToken,
     incoming_idx: usize,
     improper_drop_warner: IncomingImproperDropWarner,
+    /// Best-effort ALPN protocol list offered by the client, parsed from the Initial ClientHello
+    alpn: Vec<Vec<u8>>,
+    /// Best-effort SNI server name offered by the client, parsed from the Initial ClientHello
+    server_name: Option<String>,
 }
 
 impl Incoming {
@@ -1208,6 +1222,40 @@ impl Incoming {
     pub fn orig_dst_cid(&self) -> &ConnectionId {
         &self.token.orig_dst_cid
     }
+
+    /// The ALPN protocols offered by the client, parsed from the Initial packet's TLS ClientHello
+    ///
+    /// This is a best-effort *routing hint* peeked from the (unauthenticated but decrypted)
+    /// Initial packet before the TLS handshake begins. It lets the caller pick a per-connection
+    /// [`ServerConfig`] to pass to [`Endpoint::accept`] based on which protocol the client wants
+    /// (for example to co-listen QUIC and WebTransport on a single UDP port).
+    ///
+    /// Each entry is one protocol identifier from the client's
+    /// `application_layer_protocol_negotiation` extension, in the order offered.
+    ///
+    /// This is *only* a hint. Parsing fails safe: on any truncated, fragmented, or malformed
+    /// ClientHello the returned slice is empty. Correctness is still fully enforced by whichever
+    /// [`ServerConfig`] the caller selects (its own ALPN allowlist and certificate verifier), so a
+    /// wrong or empty parse here can at worst cause a handshake failure, never an authentication
+    /// downgrade.
+    pub fn alpn(&self) -> &[Vec<u8>] {
+        &self.alpn
+    }
+
+    /// The server name (SNI) offered by the client, parsed from the Initial packet's TLS ClientHello
+    ///
+    /// This is a best-effort *routing hint* peeked from the (unauthenticated but decrypted)
+    /// Initial packet before the TLS handshake begins, from the client's `server_name` extension.
+    /// It lets the caller pick a per-connection [`ServerConfig`] to pass to [`Endpoint::accept`]
+    /// before the handshake.
+    ///
+    /// This is *only* a hint. Parsing fails safe: on any truncated, fragmented, or malformed
+    /// ClientHello this returns `None`. Correctness is still fully enforced by whichever
+    /// [`ServerConfig`] the caller selects, so a wrong or absent parse here can at worst cause a
+    /// handshake failure, never an authentication downgrade.
+    pub fn server_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
+    }
 }
 
 impl fmt::Debug for Incoming {
@@ -1239,6 +1287,188 @@ impl Drop for IncomingImproperDropWarner {
                (may cause memory leak and eventual inability to accept new connections)"
         );
     }
+}
+
+/// Best-effort peek at the client's offered ALPN protocols and SNI from an Initial packet.
+///
+/// Decrypts a *clone* of the (still encrypted) Initial `payload` using the Initial keys, walks the
+/// QUIC frames to reassemble the contiguous CRYPTO stream starting at offset 0, and parses the TLS
+/// ClientHello out of it. This never disturbs the caller's `payload`. On any failure (decrypt,
+/// non-contiguous/fragmented CRYPTO, malformed ClientHello) it returns `(empty, None)` and never
+/// panics.
+fn peek_client_hello(
+    crypto: &Keys,
+    packet_number: u64,
+    header_data: &[u8],
+    payload: &BytesMut,
+) -> (Vec<Vec<u8>>, Option<String>) {
+    let mut payload = payload.clone();
+    if crypto
+        .packet
+        .remote
+        .decrypt(packet_number, header_data, &mut payload)
+        .is_err()
+    {
+        return (Vec::new(), None);
+    }
+
+    // Collect CRYPTO frames and reassemble the contiguous stream from offset 0. In the common case
+    // the ClientHello is a single CRYPTO frame at offset 0 in the first Initial.
+    let mut chunks: Vec<(u64, Bytes)> = Vec::new();
+    let iter = match frame::Iter::new(payload.freeze()) {
+        Ok(iter) => iter,
+        Err(_) => return (Vec::new(), None),
+    };
+    for f in iter {
+        match f {
+            Ok(frame::Frame::Crypto(c)) => chunks.push((c.offset, c.data)),
+            Ok(_) => {}
+            // Corrupt frame: iteration stops after this, so nothing more to collect.
+            Err(_) => break,
+        }
+    }
+
+    chunks.sort_by_key(|(offset, _)| *offset);
+    let mut buf = Vec::new();
+    let mut next = 0u64;
+    for (offset, data) in chunks {
+        if offset > next {
+            // Gap in the CRYPTO stream: we only handle contiguous data from offset 0.
+            break;
+        }
+        let end = offset + data.len() as u64;
+        if end <= next {
+            continue;
+        }
+        let skip = (next - offset) as usize;
+        buf.extend_from_slice(&data[skip..]);
+        next = end;
+    }
+
+    parse_client_hello(&buf)
+}
+
+/// A minimal bounds-checked cursor over a byte slice, used to parse the ClientHello.
+struct TlsReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> TlsReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let slice = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Option<usize> {
+        let s = self.take(2)?;
+        Some(usize::from(u16::from_be_bytes([s[0], s[1]])))
+    }
+
+    fn u24(&mut self) -> Option<usize> {
+        let s = self.take(3)?;
+        Some((usize::from(s[0]) << 16) | (usize::from(s[1]) << 8) | usize::from(s[2]))
+    }
+
+    /// Read a vector whose length is given by a preceding `u8`.
+    fn take_u8_vec(&mut self) -> Option<&'a [u8]> {
+        let n = self.u8()? as usize;
+        self.take(n)
+    }
+
+    /// Read a vector whose length is given by a preceding `u16`.
+    fn take_u16_vec(&mut self) -> Option<&'a [u8]> {
+        let n = self.u16()?;
+        self.take(n)
+    }
+}
+
+/// Parse the offered ALPN protocol list and SNI from a raw TLS ClientHello handshake message.
+///
+/// `data` is the handshake message as carried directly in QUIC CRYPTO frames (no TLS record
+/// layer). Fails safe: any shortfall yields `(empty, None)` rather than panicking.
+fn parse_client_hello(data: &[u8]) -> (Vec<Vec<u8>>, Option<String>) {
+    parse_client_hello_inner(data).unwrap_or_default()
+}
+
+fn parse_client_hello_inner(data: &[u8]) -> Option<(Vec<Vec<u8>>, Option<String>)> {
+    let mut r = TlsReader::new(data);
+    // Handshake message: msg_type(1) == ClientHello, then 24-bit length.
+    if r.u8()? != 1 {
+        return None;
+    }
+    let len = r.u24()?;
+    let body = r.take(len)?;
+
+    let mut r = TlsReader::new(body);
+    r.take(2)?; // legacy_version
+    r.take(32)?; // random
+    r.take_u8_vec()?; // legacy_session_id
+    r.take_u16_vec()?; // cipher_suites
+    r.take_u8_vec()?; // legacy_compression_methods
+    let extensions = r.take_u16_vec()?;
+
+    let mut alpn = Vec::new();
+    let mut server_name = None;
+    let mut er = TlsReader::new(extensions);
+    while er.remaining() > 0 {
+        let ext_type = er.u16()?;
+        let ext_data = er.take_u16_vec()?;
+        match ext_type {
+            // application_layer_protocol_negotiation
+            16 => alpn = parse_alpn(ext_data).unwrap_or_default(),
+            // server_name
+            0 => server_name = parse_sni(ext_data),
+            _ => {}
+        }
+    }
+
+    Some((alpn, server_name))
+}
+
+/// Parse an ALPN `ProtocolNameList` extension body.
+fn parse_alpn(ext: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut r = TlsReader::new(ext);
+    let list = r.take_u16_vec()?;
+    let mut lr = TlsReader::new(list);
+    let mut out = Vec::new();
+    while lr.remaining() > 0 {
+        let name = lr.take_u8_vec()?;
+        if name.is_empty() {
+            return None;
+        }
+        out.push(name.to_vec());
+    }
+    Some(out)
+}
+
+/// Parse a `ServerNameList` extension body, returning the first `host_name` entry.
+fn parse_sni(ext: &[u8]) -> Option<String> {
+    let mut r = TlsReader::new(ext);
+    let list = r.take_u16_vec()?;
+    let mut lr = TlsReader::new(list);
+    while lr.remaining() > 0 {
+        let name_type = lr.u8()?;
+        let host = lr.take_u16_vec()?;
+        if name_type == 0 {
+            return std::str::from_utf8(host).ok().map(str::to_owned);
+        }
+    }
+    None
 }
 
 /// Errors in the parameters being used to create a new connection
@@ -1339,4 +1569,131 @@ struct FourTuple {
     remote: SocketAddr,
     // A single socket can only listen on a single port, so no need to store it explicitly
     local_ip: Option<IpAddr>,
+}
+
+#[cfg(test)]
+mod client_hello_tests {
+    use super::{parse_client_hello, parse_client_hello_inner};
+
+    /// Prefix `body` with a `u16` big-endian length.
+    fn u16_vec(body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u16).to_be_bytes().to_vec();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Prefix `body` with a `u8` length.
+    fn u8_vec(body: &[u8]) -> Vec<u8> {
+        let mut out = vec![body.len() as u8];
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn alpn_extension(protocols: &[&[u8]]) -> Vec<u8> {
+        let mut list = Vec::new();
+        for p in protocols {
+            list.extend_from_slice(&u8_vec(p));
+        }
+        // ext_type 16, ext_data = ProtocolNameList (u16 list length + entries)
+        let mut ext = 16u16.to_be_bytes().to_vec();
+        ext.extend_from_slice(&u16_vec(&u16_vec(&list)));
+        ext
+    }
+
+    fn sni_extension(host: &str) -> Vec<u8> {
+        // ServerName entry: name_type(0) + HostName(u16 len + bytes)
+        let mut entry = vec![0u8];
+        entry.extend_from_slice(&u16_vec(host.as_bytes()));
+        // ext_type 0, ext_data = ServerNameList (u16 list length + entries)
+        let mut ext = 0u16.to_be_bytes().to_vec();
+        ext.extend_from_slice(&u16_vec(&u16_vec(&entry)));
+        ext
+    }
+
+    /// Build a minimal but well-formed ClientHello handshake message.
+    fn client_hello(extensions: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // legacy_version TLS 1.2
+        body.extend_from_slice(&[0u8; 32]); // random
+        body.extend_from_slice(&u8_vec(&[])); // legacy_session_id (empty)
+        body.extend_from_slice(&u16_vec(&[0x13, 0x01])); // cipher_suites: one suite
+        body.extend_from_slice(&u8_vec(&[0x00])); // compression: null
+        body.extend_from_slice(&u16_vec(extensions)); // extensions
+
+        let mut msg = vec![1u8]; // handshake type: ClientHello
+        let len = body.len();
+        msg.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        msg.extend_from_slice(&body);
+        msg
+    }
+
+    #[test]
+    fn parses_alpn_and_sni() {
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&sni_extension("example.com"));
+        exts.extend_from_slice(&alpn_extension(&[b"h3", b"libp2p"]));
+        let hello = client_hello(&exts);
+
+        let (alpn, sni) = parse_client_hello(&hello);
+        assert_eq!(alpn, vec![b"h3".to_vec(), b"libp2p".to_vec()]);
+        assert_eq!(sni.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn alpn_only() {
+        let hello = client_hello(&alpn_extension(&[b"h3"]));
+        let (alpn, sni) = parse_client_hello(&hello);
+        assert_eq!(alpn, vec![b"h3".to_vec()]);
+        assert_eq!(sni, None);
+    }
+
+    #[test]
+    fn no_extensions_yields_empty() {
+        let hello = client_hello(&[]);
+        let (alpn, sni) = parse_client_hello(&hello);
+        assert!(alpn.is_empty());
+        assert_eq!(sni, None);
+    }
+
+    #[test]
+    fn truncated_does_not_panic() {
+        let hello = client_hello(&alpn_extension(&[b"h3", b"libp2p"]));
+        // Every truncation must fail safe (empty/None) and never panic.
+        for len in 0..hello.len() {
+            let (alpn, sni) = parse_client_hello(&hello[..len]);
+            assert!(alpn.is_empty());
+            assert_eq!(sni, None);
+        }
+        // The full message still parses.
+        assert!(parse_client_hello_inner(&hello).is_some());
+    }
+
+    #[test]
+    fn non_client_hello_yields_empty() {
+        let mut hello = client_hello(&alpn_extension(&[b"h3"]));
+        hello[0] = 2; // ServerHello, not ClientHello
+        let (alpn, sni) = parse_client_hello(&hello);
+        assert!(alpn.is_empty());
+        assert_eq!(sni, None);
+    }
+
+    #[test]
+    fn empty_input_yields_empty() {
+        let (alpn, sni) = parse_client_hello(&[]);
+        assert!(alpn.is_empty());
+        assert_eq!(sni, None);
+    }
+
+    #[test]
+    fn garbage_does_not_panic() {
+        for bytes in [
+            vec![1u8],
+            vec![1u8, 0xff, 0xff, 0xff],
+            vec![1u8, 0, 0, 4, 0, 0, 0, 0],
+        ] {
+            let (alpn, sni) = parse_client_hello(&bytes);
+            assert!(alpn.is_empty());
+            assert_eq!(sni, None);
+        }
+    }
 }
