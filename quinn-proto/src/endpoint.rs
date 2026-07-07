@@ -1238,6 +1238,12 @@ impl Incoming {
     /// [`ServerConfig`] the caller selects (its own ALPN allowlist and certificate verifier), so a
     /// wrong or empty parse here can at worst cause a handshake failure, never an authentication
     /// downgrade.
+    ///
+    /// The hint is peeked from the *first* Initial packet only. A ClientHello that spans multiple
+    /// Initial packets (for example a large one carrying post-quantum key shares) is not yet fully
+    /// received at this stage and yields an empty slice. An empty slice therefore means "no usable
+    /// hint" (offered none, not yet received, or unparseable), not "the client offered nothing":
+    /// callers must fall back to a safe default [`ServerConfig`] rather than rejecting.
     pub fn alpn(&self) -> &[Vec<u8>] {
         &self.alpn
     }
@@ -1328,6 +1334,17 @@ fn peek_client_hello(
         }
     }
 
+    let buf = reassemble_contiguous_crypto(chunks);
+    parse_client_hello(&buf)
+}
+
+/// Reassemble the contiguous CRYPTO stream starting at offset 0 from `(offset, data)` chunks.
+///
+/// Chunks are sorted by offset; a gap before the running end stops reassembly (only data that is
+/// contiguous from offset 0 is used, since a ClientHello prefix is all we can parse). Overlapping
+/// bytes are resolved first-wins, which may differ from a full TLS stack's reassembly; that is
+/// acceptable because the result is only a routing hint (a wrong hint at worst fails the handshake).
+fn reassemble_contiguous_crypto(mut chunks: Vec<(u64, Bytes)>) -> Vec<u8> {
     chunks.sort_by_key(|(offset, _)| *offset);
     let mut buf = Vec::new();
     let mut next = 0u64;
@@ -1344,8 +1361,7 @@ fn peek_client_hello(
         buf.extend_from_slice(&data[skip..]);
         next = end;
     }
-
-    parse_client_hello(&buf)
+    buf
 }
 
 /// A minimal bounds-checked cursor over a byte slice, used to parse the ClientHello.
@@ -1465,6 +1481,13 @@ fn parse_sni(ext: &[u8]) -> Option<String> {
         let name_type = lr.u8()?;
         let host = lr.take_u16_vec()?;
         if name_type == 0 {
+            // RFC 6066 s3: HostName is `opaque HostName<1..2^16-1>`, so an empty host name is
+            // illegal; treat it as no usable hint rather than returning `Some("")`. The bytes are
+            // returned verbatim (US-ASCII per the RFC in practice, but a non-conformant U-label
+            // would pass through here); this is only a hint, so the selected config still governs.
+            if host.is_empty() {
+                return None;
+            }
             return std::str::from_utf8(host).ok().map(str::to_owned);
         }
     }
@@ -1573,7 +1596,12 @@ struct FourTuple {
 
 #[cfg(test)]
 mod client_hello_tests {
-    use super::{parse_client_hello, parse_client_hello_inner};
+    use super::{parse_client_hello, parse_client_hello_inner, reassemble_contiguous_crypto};
+    use bytes::Bytes;
+
+    fn crypto(offset: u64, data: &[u8]) -> (u64, Bytes) {
+        (offset, Bytes::copy_from_slice(data))
+    }
 
     /// Prefix `body` with a `u16` big-endian length.
     fn u16_vec(body: &[u8]) -> Vec<u8> {
@@ -1695,5 +1723,82 @@ mod client_hello_tests {
             assert!(alpn.is_empty());
             assert_eq!(sni, None);
         }
+    }
+
+    #[test]
+    fn empty_sni_host_is_none() {
+        // RFC 6066 s3: HostName must be non-empty; an empty host is not a usable hint.
+        let hello = client_hello(&sni_extension(""));
+        let (_alpn, sni) = parse_client_hello(&hello);
+        assert_eq!(sni, None);
+    }
+
+    #[test]
+    fn reassembly_single_chunk() {
+        assert_eq!(
+            reassemble_contiguous_crypto(vec![crypto(0, &[1, 2, 3])]),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn reassembly_out_of_order_and_split() {
+        // Two contiguous chunks delivered out of order reassemble in offset order.
+        assert_eq!(
+            reassemble_contiguous_crypto(vec![crypto(3, &[4, 5]), crypto(0, &[1, 2, 3])]),
+            vec![1, 2, 3, 4, 5]
+        );
+    }
+
+    #[test]
+    fn reassembly_gap_at_start_is_empty() {
+        // First byte missing (offset > 0): nothing contiguous from 0.
+        assert!(reassemble_contiguous_crypto(vec![crypto(1, &[2, 3])]).is_empty());
+    }
+
+    #[test]
+    fn reassembly_mid_gap_stops() {
+        // Contiguous prefix is returned; the post-gap chunk is dropped.
+        assert_eq!(
+            reassemble_contiguous_crypto(vec![crypto(0, &[1, 2]), crypto(5, &[6])]),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn reassembly_overlap_first_wins() {
+        // Overlapping bytes keep the earlier chunk's data and append only the new tail.
+        assert_eq!(
+            reassemble_contiguous_crypto(vec![crypto(0, &[1, 2, 3]), crypto(2, &[99, 4, 5])]),
+            vec![1, 2, 3, 4, 5]
+        );
+    }
+
+    #[test]
+    fn reassembly_contained_duplicate() {
+        // A chunk fully contained in what we already have contributes nothing.
+        assert_eq!(
+            reassemble_contiguous_crypto(vec![crypto(0, &[1, 2, 3, 4]), crypto(1, &[2, 3])]),
+            vec![1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn reassembly_empty_input() {
+        assert!(reassemble_contiguous_crypto(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn reassembly_split_client_hello_parses() {
+        // A ClientHello split across two contiguous CRYPTO chunks reassembles and parses.
+        let hello = client_hello(&alpn_extension(&[b"h3"]));
+        let (head, tail) = hello.split_at(hello.len() / 2);
+        let buf = reassemble_contiguous_crypto(vec![
+            crypto(head.len() as u64, tail),
+            crypto(0, head),
+        ]);
+        assert_eq!(buf, hello);
+        let (alpn, _sni) = parse_client_hello(&buf);
+        assert_eq!(alpn, vec![b"h3".to_vec()]);
     }
 }
